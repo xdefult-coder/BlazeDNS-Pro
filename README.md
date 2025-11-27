@@ -98,3 +98,11 @@ Flag	Description	Default
 -format	Output format: json, csv, plain	json
 -rec	Enable recursive discovery	false
 -max-recursion	Maximum recursion depth	2
+
+
+
+git clone https://github.com/YOUR-USERNAME/blezedns.git
+cd blezedns
+go build -o blezedns main.go
+sudo mv blezedns /usr/local/bin/
+
