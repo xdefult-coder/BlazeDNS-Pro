@@ -3,8 +3,13 @@
 BlazeDNS Pro 🚀
 
 https://img.shields.io/badge/BlazeDNS-Pro-brightgreen
+
+
 https://img.shields.io/badge/Go-1.19%252B-blue
+
+
 https://img.shields.io/badge/License-MIT-green
+
 
 A high-performance DNS brute-forcing tool written in Go, designed for penetration testers and security researchers. BlazeDNS Pro combines speed, accuracy, and advanced features to efficiently discover subdomains.
 text
