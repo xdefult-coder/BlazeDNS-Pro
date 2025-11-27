@@ -13,6 +13,7 @@ package main
 //   ./blazedns-pro -d example.com -w wordlist.txt -r resolvers.txt -o results.json -c 500 -qps 200 -perm -rec
 
 import (
+	"bufio"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -20,15 +21,15 @@ import (
 	"fmt"
 	"github.com/miekg/dns"
 	"io"
-	"io/ioutil"
-	"math/rand"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"math/rand"
 )
 
 const banner = `
@@ -118,6 +119,18 @@ func (rp *ResolverPool) MarkFail(addr string) {
 	}
 }
 
+// SnapshotStats returns a copy of resolver stats safe for printing.
+func (rp *ResolverPool) SnapshotStats() map[string]ResolverStats {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	snap := make(map[string]ResolverStats, len(rp.resolvers))
+	for _, r := range rp.resolvers {
+		s := rp.stats[r]
+		snap[r] = ResolverStats{Address: s.Address, Success: s.Success, Fail: s.Fail}
+	}
+	return snap
+}
+
 type WildcardDetector struct {
 	domain      string
 	wildcardIPs map[string]struct{}
@@ -142,17 +155,23 @@ func (w *WildcardDetector) AddIPs(ips []string) {
 }
 
 func (w *WildcardDetector) IsWildcard(ips []string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if !w.detected {
 		return false
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	for _, ip := range ips {
 		if _, ok := w.wildcardIPs[ip]; ok {
 			return true
 		}
 	}
 	return false
+}
+
+func (w *WildcardDetector) Count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.wildcardIPs)
 }
 
 func shuffleStrings(s []string) []string {
@@ -166,7 +185,7 @@ func readLines(path string) ([]string, error) {
 	if path == "-" {
 		// read stdin
 		var lines []string
-		buf, err := ioutil.ReadAll(os.Stdin)
+		buf, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return nil, err
 		}
@@ -183,7 +202,7 @@ func readLines(path string) ([]string, error) {
 	}
 	defer f.Close()
 	var lines []string
-	reader := io.NewScanner(f)
+	reader := bufio.NewScanner(f)
 	for reader.Scan() {
 		t := strings.TrimSpace(reader.Text())
 		if t != "" {
@@ -271,7 +290,9 @@ func resolveCNAME(resolverAddr, name string, timeout time.Duration) ([]string, e
 	results := []string{}
 	for _, ans := range in.Answer {
 		if cnam, ok := ans.(*dns.CNAME); ok {
-			results = append(results, cnam.Target)
+			// trim trailing dot
+			target := strings.TrimSuffix(cnam.Target, ".")
+			results = append(results, target)
 		}
 	}
 	return results, nil
@@ -515,10 +536,30 @@ func (s *Scanner) PrintSummary(start time.Time) {
 	}
 	// top resolvers stats
 	fmt.Println("    Resolver stats (top):")
+	snap := s.resPool.SnapshotStats()
 	for _, r := range s.cfg.Resolvers {
-		stat := s.resPool.stats[r]
-		fmt.Printf("      %s success=%d fail=%d\n", r, stat.Success, stat.Fail)
+		if stat, ok := snap[r]; ok {
+			fmt.Printf("      %s success=%d fail=%d\n", r, stat.Success, stat.Fail)
+		} else {
+			fmt.Printf("      %s (no stats)\n", r)
+		}
 	}
+}
+
+func normalizeResolvers(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, r := range list {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		// if contains port, keep as-is, else add :53
+		if !strings.Contains(r, ":") {
+			r = r + ":53"
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 func main() {
@@ -553,9 +594,9 @@ func main() {
 		fmt.Printf("failed to load wordlist: %v\n", err)
 		os.Exit(1)
 	}
-	// load resolvers
+
+	// load resolvers into resolversList
 	var resolversList []string
-	// if file exists
 	if _, err := os.Stat(*resolvers); err == nil {
 		lines, err := readLines(*resolvers)
 		if err != nil {
@@ -563,7 +604,6 @@ func main() {
 			os.Exit(1)
 		}
 		for _, l := range lines {
-			// allow ip or ip:port
 			resolversList = append(resolversList, strings.TrimSpace(l))
 		}
 	} else if strings.Contains(*resolvers, ",") {
@@ -574,14 +614,7 @@ func main() {
 		resolversList = append(resolversList, strings.TrimSpace(*resolvers))
 	}
 
-	// normalize resolvers (ensure no empty)
-	cleanResolvers := make([]string, 0, len(resolversList))
-	for _, r := range resolversList {
-		if r == "" {
-			continue
-		}
-		cleanResolvers = append(cleanResolvers, r)
-	}
+	cleanResolvers := normalizeResolvers(resolversList)
 	if len(cleanResolvers) == 0 {
 		fmt.Println("no resolvers provided")
 		os.Exit(1)
@@ -604,22 +637,36 @@ func main() {
 
 	scanner := NewScanner(cfg)
 
+	// handle SIGINT to cancel gracefully
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	go func() {
+		<-sigCh
+		fmt.Println("\n[!] Interrupted — shutting down...")
+		cancel()
+	}()
 
 	start := time.Now()
 	fmt.Printf("[+] Starting BlazeDNS Pro (Go) against %s\n", cfg.Domain)
 	fmt.Printf("[+] Wordlist size: %d\n", len(cfg.Wordlist))
 	fmt.Printf("[+] Concurrency: %d\n", cfg.Concurrency)
 	fmt.Printf("[+] Resolvers: %d\n", len(cfg.Resolvers))
+
 	// wildcard detection
-	fmt.Println("[+] Detecting wildcard DNS...")
-	scanner.detectWildcard(ctx)
-	if scanner.wildcard.detected {
-		fmt.Printf("[!] Wildcard detected: %d IP(s)\n", len(scanner.wildcard.wildcardIPs))
-	} else {
-		fmt.Println("[+] No wildcard detected")
+	if !*noProgress {
+		fmt.Println("[+] Detecting wildcard DNS...")
 	}
+	scanner.detectWildcard(ctx)
+	if scanner.wildcard.Count() > 0 {
+		fmt.Printf("[!] Wildcard detected: %d IP(s)\n", scanner.wildcard.Count())
+	} else {
+		if !*noProgress {
+			fmt.Println("[+] No wildcard detected")
+		}
+	}
+
 	// generate targets
 	var targets []string
 	if cfg.Permutations {
@@ -694,11 +741,14 @@ func main() {
 				tmap[t] = struct{}{}
 			}
 			nextTargets = []string{}
+			// Use the resultsMu to safely check foundSet
+			scanner.resultsMu.Lock()
 			for t := range tmap {
 				if _, ok := scanner.foundSet[t]; !ok {
 					nextTargets = append(nextTargets, t)
 				}
 			}
+			scanner.resultsMu.Unlock()
 			if len(nextTargets) == 0 {
 				break
 			}
